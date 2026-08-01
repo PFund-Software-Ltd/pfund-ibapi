@@ -1,6 +1,20 @@
 """
-Copyright (C) 2026 Interactive Brokers LLC. All rights reserved. This code is subject to the terms
- and conditions of the IB API Non-Commercial License or the IB API Commercial License, as applicable.
+Python Testbed
+
+Copyright (C) 2013-2026  Interactive Brokers LLC
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
 """
 
 import argparse
@@ -127,6 +141,14 @@ from ibapi.protobuf.MarketDepthExchanges_pb2 import MarketDepthExchanges as Mark
 from ibapi.protobuf.ConfigRequest_pb2 import ConfigRequest as ConfigRequestProto
 from ibapi.protobuf.ConfigResponse_pb2 import ConfigResponse as ConfigResponseProto
 from ibapi.protobuf.UpdateConfigResponse_pb2 import UpdateConfigResponse as UpdateConfigResponseProto
+
+APP_NAME = "TWS API Python Testbed"
+LICENSE = [
+    "Copyright (C) 2013-2026  Interactive Brokers LLC",
+    "This program comes with ABSOLUTELY NO WARRANTY.",
+    "This is free software, and you are welcome to redistribute it",
+    "under certain conditions; see LICENSE or <https://www.gnu.org/licenses/gpl-3.0.html>.",
+]
 
 def SetupLogger():
     if not os.path.exists("log"):
@@ -2738,6 +2760,11 @@ class TestApp(TestWrapper, TestClient):
     # ! [update_config_response_protobuf]
 
 def main():
+    print(APP_NAME)
+    for line in LICENSE:
+        print(line)
+    print()
+
     SetupLogger()
     logging.debug("now is %s", datetime.datetime.now())
     logging.getLogger().setLevel(logging.ERROR)
