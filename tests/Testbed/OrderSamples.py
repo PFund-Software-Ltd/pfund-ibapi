@@ -79,6 +79,7 @@ class OrderSamples:
         order.action = action
         order.orderType = "MKT"
         order.totalQuantity = quantity
+        order.tif = "DAY"
         #! [market]
         return order
     
