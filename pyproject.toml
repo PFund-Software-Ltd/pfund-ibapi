@@ -1,6 +1,6 @@
 [project]
 name = "pfund-ibapi"
-version = "10.50.1"
+version = "10.50.2"
 description = "Interactive Brokers TWS Python API repackaged for easy install"
 license = { file = "LICENSE" }
 authors = [
