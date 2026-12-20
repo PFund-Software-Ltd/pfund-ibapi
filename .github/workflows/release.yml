@@ -4,6 +4,14 @@ on:
   schedule:
     - cron: "0 0 * * *"   # daily at 00:00 UTC — checks IB for a new version; no-ops if none
   workflow_dispatch:        # manual "Run workflow" button, for testing / on-demand
+    inputs:
+      post:
+        description: >-
+          Post-release number (e.g. 1 -> 10.50.2.post1). Use it to re-release an IB version
+          that's already been uploaded, e.g. after fixing packaging or a workflow bug: PyPI
+          never accepts the same version twice. Leave empty for a normal release.
+        required: false
+        default: ""
 
 env:
   # IB's TWS API downloads (replaced the old zip list on interactivebrokers.github.io).
@@ -28,6 +36,8 @@ jobs:
 
       - name: Detect the IB TWS API version on the Stable channel
         id: detect
+        env:
+          POST: ${{ inputs.post }}   # empty on scheduled runs
         run: |
           set -euo pipefail
 
@@ -52,14 +62,26 @@ jobs:
           channel="${IB_CHANNEL,,}"   # Stable -> stable (the URL path is lowercase)
           installer_url="$IB_BASE_URL/$channel/tws-api-$channel-linux-x64.sh"
 
-          { echo "version=$version"; echo "raw_version=$raw_version"; echo "installer_url=$installer_url"; } >> "$GITHUB_OUTPUT"
-          echo "Detected $IB_CHANNEL $raw_version -> $version"
+          # The version we publish: IB's, plus ".postN" if a post-release was requested.
+          # ibapi.__version__ always stays IB's own; only the package version changes.
+          if [ -n "$POST" ]; then
+            [[ "$POST" =~ ^[0-9]+$ ]] || { echo "::error::post must be a number, got '$POST'"; exit 1; }
+            pkg_version="$version.post$POST"
+          else
+            pkg_version="$version"
+          fi
+
+          {
+            echo "version=$version"; echo "pkg_version=$pkg_version"
+            echo "raw_version=$raw_version"; echo "installer_url=$installer_url"
+          } >> "$GITHUB_OUTPUT"
+          echo "Detected $IB_CHANNEL $raw_version -> $version (publishing as $pkg_version)"
 
       - name: Skip if this version is already on PyPI
         id: check
         run: |
           set -euo pipefail
-          version="${{ steps.detect.outputs.version }}"
+          version="${{ steps.detect.outputs.pkg_version }}"
 
           # curl -f fails on 404, so success means the version already exists on PyPI.
           if curl -sf "https://pypi.org/pypi/pfund-ibapi/$version/json" >/dev/null; then
@@ -117,8 +139,8 @@ jobs:
           grep -q "${{ steps.detect.outputs.raw_version }}" "$IB_INSTALL_DIR/API_VersionNum.txt" \
             || { echo "::error::API_VersionNum.txt does not say ${{ steps.detect.outputs.raw_version }}"; exit 1; }
 
-          echo "version=$new_version" >> "$GITHUB_OUTPUT"
-          echo "Release version: $new_version"
+          { echo "version=$new_version"; echo "pkg_version=${{ steps.detect.outputs.pkg_version }}"; } >> "$GITHUB_OUTPUT"
+          echo "IB version: $new_version, package version: ${{ steps.detect.outputs.pkg_version }}"
 
       - name: Stage IB sources into the repo
         if: steps.check.outputs.proceed == 'true'
@@ -166,7 +188,7 @@ jobs:
         if: steps.check.outputs.proceed == 'true'
         run: |
           set -euo pipefail
-          ver="${{ steps.version.outputs.version }}"
+          ver="${{ steps.version.outputs.pkg_version }}"
           sed -i -E 's/^version = "[^"]*"/version = "'"$ver"'"/' pyproject.toml
           grep -nE '^version = ' pyproject.toml
 
@@ -186,7 +208,10 @@ jobs:
         if: steps.check.outputs.proceed == 'true'
         run: |
           set -euo pipefail
-          ver="${{ steps.version.outputs.version }}"
+          ver="${{ steps.version.outputs.version }}"            # IB's, e.g. 10.50.2
+          pkg_ver="${{ steps.version.outputs.pkg_version }}"    # ours, e.g. 10.50.2.post1
+          ls dist/pfund_ibapi-"$pkg_ver"-*.whl dist/pfund_ibapi-"$pkg_ver".tar.gz >/dev/null \
+            || { echo "::error::dist/ does not contain pfund-ibapi $pkg_ver"; exit 1; }
           # Fresh env with only the wheel and its declared deps: catches a broken
           # protobuf pin or a package that doesn't import.
           uv run --isolated --no-project --with dist/*.whl python -c "
@@ -204,6 +229,7 @@ jobs:
         run: |
           set -euo pipefail
           ver="${{ steps.version.outputs.version }}"
+          pkg_ver="${{ steps.version.outputs.pkg_version }}"
 
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -211,7 +237,17 @@ jobs:
           # Stage only IB's sources + our version/readme/license — never build artifacts (dist/).
           git add -A ibapi tests pyproject.toml README.md LICENSE MANIFEST.in pylintrc tox.ini setup.py.bk
 
-          git commit -m "Upgrade to IB TWS API $ver"
+          # A republish of a version already in the repo changes nothing: don't fail on it.
+          if git diff --cached --quiet; then
+            echo "Repo already matches pfund-ibapi $pkg_ver — nothing to commit."
+            exit 0
+          fi
+
+          if [ "$pkg_ver" = "$ver" ]; then
+            git commit -m "Upgrade to IB TWS API $ver"
+          else
+            git commit -m "Republish IB TWS API $ver as pfund-ibapi $pkg_ver"
+          fi
           git push origin HEAD:main
 
       - name: Create GitHub release
@@ -221,11 +257,19 @@ jobs:
         run: |
           set -euo pipefail
           ver="${{ steps.version.outputs.version }}"
+          pkg_ver="${{ steps.version.outputs.pkg_version }}"
+
+          # The GitHub release follows the PyPI version. If it already exists (e.g. created by an
+          # earlier run that published before PyPI forgot the project), leave it alone.
+          if gh release view "v$pkg_ver" >/dev/null 2>&1; then
+            echo "GitHub release v$pkg_ver already exists — skipping."
+            exit 0
+          fi
 
           # We attach our built wheel/sdist, not IB's installer: the installer bundles a JRE
           # and other non-ibapi components we have no reason to redistribute.
-          gh release create "v$ver" \
-            --title "pfund-ibapi $ver" \
+          gh release create "v$pkg_ver" \
+            --title "pfund-ibapi $pkg_ver" \
             --notes "Repackaged Interactive Brokers TWS API $ver (${IB_CHANNEL} channel), licensed GPL-3.0-or-later.
           Built from IB's Linux installer: ${{ steps.detect.outputs.installer_url }}
           Installer sha256: ${{ steps.download.outputs.sha256 }}" \
