@@ -1,7 +1,12 @@
 # pfund-ibapi
 Interactive Brokers TWS Python API repackaged for easy install
 
-Python API (the `ibapi` folder) was downloaded from https://interactivebrokers.github.io/index.html.
+Python API (the `ibapi` folder) is taken unmodified from the **Stable** channel of IB's official TWS API downloads (source URL: see [release.yml](.github/workflows/release.yml)). The package version follows IB's (e.g. TWS API 1050.02 → `pfund-ibapi` 10.50.2).
+
+This is not an official Interactive Brokers package.
+
+## License
+`ibapi` is © Interactive Brokers LLC and licensed under the GNU General Public License v3.0 or later (see [LICENSE](LICENSE)), as IB's TWS API has been since version 10.49.1.
 
 ## Installation
 ```bash

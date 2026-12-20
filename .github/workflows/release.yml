@@ -5,6 +5,17 @@ on:
     - cron: "0 0 * * *"   # daily at 00:00 UTC — checks IB for a new version; no-ops if none
   workflow_dispatch:        # manual "Run workflow" button, for testing / on-demand
 
+env:
+  # IB's TWS API downloads (replaced the old zip list on interactivebrokers.github.io).
+  # The page is $IB_BASE_URL/index.html; each channel's Linux installer is
+  # $IB_BASE_URL/<channel>/tws-api-<channel>-linux-x64.sh (built in the steps below).
+  IB_BASE_URL: https://download2.interactivebrokers.com/installers/tws-api
+  # We track IB's Stable channel: pfund trades real money, and Stable is what IB recommends
+  # for production and what most users' TWS / IB Gateway run. "Stable" or "Latest",
+  # spelled as the page's section heading.
+  IB_CHANNEL: Stable
+  IB_INSTALL_DIR: /tmp/twsapi
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -13,34 +24,36 @@ jobs:
       contents: write   # create the GitHub release / push the version bump
     steps:
       - name: Check out this repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Detect latest IB TWS API (Mac/Unix) version
+      - name: Detect the IB TWS API version on the Stable channel
         id: detect
         run: |
           set -euo pipefail
 
-          response="$(curl -fsSL https://interactivebrokers.github.io)"
+          page="$(curl -fsSL "$IB_BASE_URL/index.html")"
 
-          # Latest Mac/Unix zip: the macunix link whose line is also marked "Latest"
-          # (we track IB's Latest channel by choice). grep exits non-zero — and with
-          # `set -e` fails the step — if the link is missing or the page changes.
-          path="$(printf '%s' "$response" \
-            | grep -oP 'interactivebrokers.*twsapi_macunix.*zip(?=.*Latest)')"
+          # The page has one section per channel: <h2><span>Stable</span></h2>, followed by
+          # "Version: <strong>1050.02</strong>". Take the first Version after our channel's
+          # heading. grep exits non-zero (and fails the step) if the layout changes.
+          # (sed's range ends at that Version line, so grep needs no -m1: an early-exiting
+          # reader would SIGPIPE the writer and fail the step under pipefail.)
+          raw_version="$(printf '%s\n' "$page" \
+            | sed -n "/<span>${IB_CHANNEL}<\/span>/,/Version:/p" \
+            | grep -oP 'Version:\s*<strong>\K[0-9]+\.[0-9]+')"   # 1050.02
 
-          file_url="https://${path}"
-          file_name="$(basename "$path")"                                # twsapi_macunix.1047.01.zip
-          raw_version="$(echo "$file_name" | grep -oP '[0-9]+\.[0-9]+')" # 1047.01
-
-          # IB build number -> PEP 440 version: 1047.01 -> 10.47.1
+          # IB build number -> PEP 440 version: 1050.02 -> 10.50.2
           # (last two digits of the build are the minor, so this also works for 9.x).
-          build="${raw_version%.*}"           # 1047
-          micro="${raw_version#*.}"           # 01
-          minor="$((10#${build: -2}))"        # 47   (10# strips a leading zero, e.g. 1101 -> 1)
-          version="${build%??}.${minor}.$((10#$micro))"   # 10.47.1
+          build="${raw_version%.*}"           # 1050
+          micro="${raw_version#*.}"           # 02
+          minor="$((10#${build: -2}))"        # 50   (10# strips a leading zero, e.g. 1101 -> 1)
+          version="${build%??}.${minor}.$((10#$micro))"   # 10.50.2
 
-          { echo "version=$version"; echo "file_url=$file_url"; echo "file_name=$file_name"; } >> "$GITHUB_OUTPUT"
-          echo "Detected $file_name -> $version"
+          channel="${IB_CHANNEL,,}"   # Stable -> stable (the URL path is lowercase)
+          installer_url="$IB_BASE_URL/$channel/tws-api-$channel-linux-x64.sh"
+
+          { echo "version=$version"; echo "raw_version=$raw_version"; echo "installer_url=$installer_url"; } >> "$GITHUB_OUTPUT"
+          echo "Detected $IB_CHANNEL $raw_version -> $version"
 
       - name: Skip if this version is already on PyPI
         id: check
@@ -57,32 +70,39 @@ jobs:
 
           echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
 
-      - name: Download IB TWS API zip
+      - name: Download and unpack the IB TWS API installer
+        id: download
         if: steps.check.outputs.proceed == 'true'
         run: |
           set -euo pipefail
-          zip="/tmp/${{ steps.detect.outputs.file_name }}"
+          installer_url="${{ steps.detect.outputs.installer_url }}"
+          installer="/tmp/$(basename "$installer_url")"
 
-          curl -fsSL "${{ steps.detect.outputs.file_url }}" --output "$zip"
+          curl -fsSL "$installer_url" --output "$installer"
+          sha256="$(sha256sum "$installer" | cut -d' ' -f1)"
+          ls -la "$installer"; echo "sha256: $sha256"
 
-          # Sanity-check: it must be a real zip that contains the Python client.
-          unzip -l "$zip" | grep -q 'source/pythonclient/ibapi/__init__.py' \
-            || { echo "::error::Downloaded zip is missing the Python client"; exit 1; }
+          # install4j installer: -q = unattended (no GUI, default answers), -dir = target folder.
+          rm -rf "$IB_INSTALL_DIR"
+          sh "$installer" -q -dir "$IB_INSTALL_DIR"
 
-          ls -la "$zip"
+          # Sanity-check: the install must contain the Python client and IB's license.
+          for f in source/pythonclient/ibapi/__init__.py source/pythonclient/setup.py LICENSE API_VersionNum.txt; do
+            [ -f "$IB_INSTALL_DIR/$f" ] || { echo "::error::installed TWS API is missing $f"; exit 1; }
+          done
+
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
 
       - name: Resolve and validate the release version
         id: version
         if: steps.check.outputs.proceed == 'true'
         run: |
           set -euo pipefail
-          zip="/tmp/${{ steps.detect.outputs.file_name }}"
+          pc="$IB_INSTALL_DIR/source/pythonclient"
 
-          # Read IB's authoritative __version__ straight from the zip (just the one
-          # file, no full extract). runpy executes ibapi/__init__.py so we get the
-          # EXACT string IB's own get_version_string() produces, suffix and all.
-          unzip -p "$zip" 'IBJts/source/pythonclient/ibapi/__init__.py' > /tmp/ib_init.py
-          new_version="$(python3 -c "import runpy; print(runpy.run_path('/tmp/ib_init.py')['__version__'])")"
+          # Read IB's authoritative __version__ from the installed package. runpy executes
+          # ibapi/__init__.py so we get the EXACT string IB's get_version_string() produces.
+          new_version="$(python3 -c "import runpy; print(runpy.run_path('$pc/ibapi/__init__.py')['__version__'])")"
 
           # Only ship a plain X.Y.Z FINAL release. Reject "1a", "rc1", extra segments,
           # or empty — anything PyPI would normalize or hide (e.g. "10.47.1a" is a
@@ -90,10 +110,12 @@ jobs:
           echo "$new_version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
             || { echo "::error::IB version '$new_version' is not a plain X.Y.Z final release — refusing to release"; exit 1; }
 
-          # The authoritative version (what we publish) must match what detect derived from
-          # the filename (what the PyPI skip-check queried) — else we'd check the wrong version.
+          # The installer behind the fixed "stable" URL must be the version the page announced
+          # (what the PyPI skip-check queried); the two can briefly disagree while IB rolls out.
           [ "$new_version" = "${{ steps.detect.outputs.version }}" ] \
-            || { echo "::error::version mismatch: zip=$new_version detect=${{ steps.detect.outputs.version }}"; exit 1; }
+            || { echo "::error::version mismatch: installer=$new_version page=${{ steps.detect.outputs.version }}"; exit 1; }
+          grep -q "${{ steps.detect.outputs.raw_version }}" "$IB_INSTALL_DIR/API_VersionNum.txt" \
+            || { echo "::error::API_VersionNum.txt does not say ${{ steps.detect.outputs.raw_version }}"; exit 1; }
 
           echo "version=$new_version" >> "$GITHUB_OUTPUT"
           echo "Release version: $new_version"
@@ -102,12 +124,8 @@ jobs:
         if: steps.check.outputs.proceed == 'true'
         run: |
           set -euo pipefail
-          zip="/tmp/${{ steps.detect.outputs.file_name }}"
-          src="/tmp/ibapi_extracted"
-
-          rm -rf "$src"
-          unzip -q "$zip" -d "$src"
-          pc="$src/IBJts/source/pythonclient"
+          root="$IB_INSTALL_DIR"
+          pc="$root/source/pythonclient"
 
           # 1. ibapi/ package — mirror exactly so files IB *removed* also disappear.
           rsync -a --delete "$pc/ibapi/" ibapi/
@@ -120,14 +138,18 @@ jobs:
           # 3. IB's setup.py is kept only as a backup reference (we build via pyproject.toml).
           cp "$pc/setup.py" setup.py.bk
 
-          # 4. IB's test suite -> tests/, but DON'T disturb our tests/Testbed (handled next).
+          # 4. IB's license (GPL-3.0-or-later since TWS API 10.49.1) — ships in our wheel/sdist.
+          cp "$root/LICENSE" LICENSE
+
+          # 5. IB's test suite -> tests/, but DON'T disturb our tests/Testbed (handled next).
           rsync -a --delete --exclude 'Testbed/' "$pc/tests/" tests/
 
-          # 5. Python sample app -> tests/Testbed (mirror exactly).
-          rsync -a --delete "$src/IBJts/samples/Python/Testbed/" tests/Testbed/
+          # 6. Python sample app -> tests/Testbed (mirror exactly). Keep our .gitignore there:
+          #    IB's old zip shipped it, but the installer drops dotfiles.
+          rsync -a --delete --exclude '.gitignore' "$root/samples/Python/Testbed/" tests/Testbed/
 
-          # 6. README.md: keep OUR header (everything through the first '---' line),
-          #    then refresh IB's original README below it from the new zip.
+          # 7. README.md: keep OUR header (everything through the first '---' line),
+          #    then refresh IB's original README below it.
           grep -qx -- '---' README.md \
             || { echo "::error::README.md: no '---' separator found — cannot locate where IB's section begins"; exit 1; }
           awk '{print} /^---$/{exit}' README.md > /tmp/readme.head
@@ -136,7 +158,11 @@ jobs:
           echo "Working tree after staging IB sources:"
           git status --short
 
-      - name: Bump pyproject.toml version
+      - name: Install uv
+        if: steps.check.outputs.proceed == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Bump pyproject.toml version and sync dependencies
         if: steps.check.outputs.proceed == 'true'
         run: |
           set -euo pipefail
@@ -144,9 +170,9 @@ jobs:
           sed -i -E 's/^version = "[^"]*"/version = "'"$ver"'"/' pyproject.toml
           grep -nE '^version = ' pyproject.toml
 
-      - name: Install uv
-        if: steps.check.outputs.proceed == 'true'
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+          # IB pins its runtime deps (e.g. protobuf==7.36.2) in setup.py; carry them over.
+          # (uv reads the script's inline metadata and runs it in a throwaway env with tomlkit.)
+          uv run .github/scripts/sync_dependencies.py setup.py.bk pyproject.toml
 
       - name: Build the wheel and sdist
         if: steps.check.outputs.proceed == 'true'
@@ -156,9 +182,22 @@ jobs:
           uv build
           ls -la dist
 
+      - name: Smoke-test the built wheel
+        if: steps.check.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          ver="${{ steps.version.outputs.version }}"
+          # Fresh env with only the wheel and its declared deps: catches a broken
+          # protobuf pin or a package that doesn't import.
+          uv run --isolated --no-project --with dist/*.whl python -c "
+          import ibapi, ibapi.client, ibapi.wrapper
+          assert ibapi.__version__ == '$ver', ibapi.__version__
+          print('ibapi', ibapi.__version__, 'imports OK')
+          "
+
       - name: Publish to PyPI
         if: steps.check.outputs.proceed == 'true'
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
 
       - name: Commit the updated sources back to main
         if: steps.check.outputs.proceed == 'true'
@@ -169,22 +208,25 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Stage only IB's sources + our version/readme — never build artifacts (dist/).
-          git add -A ibapi tests pyproject.toml README.md MANIFEST.in pylintrc tox.ini setup.py.bk
+          # Stage only IB's sources + our version/readme/license — never build artifacts (dist/).
+          git add -A ibapi tests pyproject.toml README.md LICENSE MANIFEST.in pylintrc tox.ini setup.py.bk
 
           git commit -m "Upgrade to IB TWS API $ver"
           git push origin HEAD:main
 
-      - name: Create GitHub release and attach the IB zip
+      - name: Create GitHub release
         if: steps.check.outputs.proceed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           ver="${{ steps.version.outputs.version }}"
-          zip="/tmp/${{ steps.detect.outputs.file_name }}"
 
+          # We attach our built wheel/sdist, not IB's installer: the installer bundles a JRE
+          # and other non-ibapi components we have no reason to redistribute.
           gh release create "v$ver" \
             --title "pfund-ibapi $ver" \
-            --notes "Repackaged Interactive Brokers TWS API $ver. The attached zip is the original IB Mac/Unix download this release was built from." \
-            "$zip"
+            --notes "Repackaged Interactive Brokers TWS API $ver (${IB_CHANNEL} channel), licensed GPL-3.0-or-later.
+          Built from IB's Linux installer: ${{ steps.detect.outputs.installer_url }}
+          Installer sha256: ${{ steps.download.outputs.sha256 }}" \
+            dist/*
