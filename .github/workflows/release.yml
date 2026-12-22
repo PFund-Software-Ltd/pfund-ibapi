@@ -79,15 +79,26 @@ jobs:
 
       - name: Skip if this version is already on PyPI
         id: check
+        env:
+          POST: ${{ inputs.post }}   # empty on scheduled runs
+          VERSION: ${{ steps.detect.outputs.version }}
+          PKG_VERSION: ${{ steps.detect.outputs.pkg_version }}
         run: |
           set -euo pipefail
-          version="${{ steps.detect.outputs.pkg_version }}"
 
-          # curl -f fails on 404, so success means the version already exists on PyPI.
-          if curl -sf "https://pypi.org/pypi/pfund-ibapi/$version/json" >/dev/null; then
-            proceed=false; echo "pfund-ibapi $version is already on PyPI — nothing to do."
+          # A failed request fails the step: "can't reach PyPI" must not look like "new version".
+          releases="$(curl -fsSL --retry 3 https://pypi.org/pypi/pfund-ibapi/json | jq -r '.releases | keys[]')"
+
+          # Post-release requested: only that exact version counts. Otherwise X.Y.Z.postN counts
+          # as X.Y.Z too: it ships the same IB version, and X.Y.Z itself may have been deleted
+          # from PyPI, which never accepts a deleted version again.
+          pattern="^${PKG_VERSION//./[.]}\$"
+          [ -n "$POST" ] || pattern="^${VERSION//./[.]}([.]post[0-9]+)?\$"
+
+          if found="$(grep -E "$pattern" <<< "$releases")"; then
+            proceed=false; echo "Already on PyPI:" $found "— nothing to do."
           else
-            proceed=true;  echo "pfund-ibapi $version is new — proceeding."
+            proceed=true;  echo "pfund-ibapi $PKG_VERSION is new — proceeding."
           fi
 
           echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
